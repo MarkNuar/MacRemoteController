@@ -15,6 +15,13 @@ def setup(log_path: Optional[str]) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
     f = open(log_path, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = f
+    # Also catch messages that native libraries (SDL, macOS) write straight to the
+    # process's output, bypassing Python. pythonw.exe has no such descriptors.
+    for fd in (1, 2):
+        try:
+            os.dup2(f.fileno(), fd)
+        except OSError:
+            pass
 
 
 def log(*args) -> None:

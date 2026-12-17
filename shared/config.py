@@ -20,6 +20,9 @@ class Config:
     keepalive_hz: float = 20.0     # sender: resend rate while nothing changes
     idle_after_s: float = 10.0     # sender: poll more slowly after the controller is untouched this long
     idle_rate_hz: float = 40.0     # sender: poll rate while idle; set equal to rate_hz to disable
+    require_rdp: bool = True       # sender: only forward while a Remote Desktop session to the PC is open
+    rdp_host: str = ""             # sender: address Windows App connects to; empty = same as host
+    rdp_port: int = 3389           # sender: Remote Desktop port (443 for a gateway)
     timeout_ms: int = 250          # receiver: release all inputs after this much silence
     max_clock_skew_s: float = 10.0  # receiver: drop packets whose clock differs more; 0 disables
 

@@ -4,6 +4,11 @@
   python3 mac/sender.py            # real controller (pygame-ce)
   python3 mac/sender.py --fake     # synthetic input, no controller or pygame needed
   python3 mac/sender.py --show     # also print the state as it changes
+  python3 mac/sender.py --always   # forward even without a Remote Desktop session
+
+With require_rdp (the default), the sender sleeps until Windows App has a Remote
+Desktop connection to the PC open: it checks every 2 s, does not touch the controller
+and sends nothing meanwhile. --fake and --always skip this check.
 
 The controller is polled at rate_hz (default 120). A packet goes out on the next
 poll after any change, and at keepalive_hz (default 20) while nothing changes.
@@ -13,6 +18,10 @@ To save power, polling slows down when there is nothing to do:
     back to rate_hz as soon as anything changes;
   * no controller connected: check for one twice a second and send nothing
     (the receiver then releases all inputs).
+
+The sender never keeps the Mac awake by itself. While you use the controller, it
+tells macOS you are active (like a key press, at most every 30 s), so the Mac sleeps
+on its normal timer once you stop playing.
 """
 from __future__ import annotations
 
@@ -29,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from shared import config as config_mod  # noqa: E402
 from shared.console import log, setup as setup_output  # noqa: E402
 from shared.protocol import BUTTONS, NEUTRAL, PadState, encode, key_from_config, new_session_id  # noqa: E402
+from mac.session import RDP_CHECK_INTERVAL, RdpWatcher, UserActivity  # noqa: E402
 
 NO_CONTROLLER_INTERVAL = 0.5  # seconds between polls while no controller is connected
 
@@ -66,6 +76,8 @@ class PygameSource:
         # (Windows App) has focus, and do not show a Dock icon.
         os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
         os.environ["SDL_MAC_BACKGROUND_APP"] = "1"
+        # SDL otherwise blocks display sleep for as long as it runs (it assumes a game window).
+        os.environ["SDL_VIDEO_ALLOW_SCREENSAVER"] = "1"
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
         try:
             import pygame
@@ -163,6 +175,8 @@ def main():
     ap.add_argument("--fake", action="store_true", help="send synthetic input instead of reading a controller")
     ap.add_argument("--show", action="store_true", help="print the state when it changes (at most 10 lines/s)")
     ap.add_argument("--host", help="override the receiver host from the config")
+    ap.add_argument("--always", action="store_true",
+                    help="forward even without a Remote Desktop session (ignores require_rdp)")
     a = ap.parse_args()
     setup_output(a.log)
 
@@ -179,12 +193,20 @@ def main():
         log("Warning: keepalive_hz=%g leaves fewer than 2 packets per %d ms timeout window."
               % (cfg.keepalive_hz, cfg.timeout_ms))
 
-    source = FakeSource() if a.fake else PygameSource()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     session = new_session_id()
     seq = 0
-    log("Sending to %s:%d, polling at %g Hz (%g Hz after %g s idle), keepalive %g Hz, source: %s. Ctrl+C to stop."
-        % (host, cfg.port, cfg.rate_hz, cfg.idle_rate_hz, cfg.idle_after_s, cfg.keepalive_hz, source.name))
+    watcher = None
+    if cfg.require_rdp and not (a.fake or a.always):
+        watcher = RdpWatcher(cfg.rdp_host or host, cfg.rdp_port, log)
+        watcher.start()
+    activity = None if a.fake else UserActivity()
+    log("Sending to %s:%d, polling at %g Hz (%g Hz after %g s idle), keepalive %g Hz. Ctrl+C to stop."
+        % (host, cfg.port, cfg.rate_hz, cfg.idle_rate_hz, cfg.idle_after_s, cfg.keepalive_hz))
+    if watcher is not None:
+        log("Forwarding only while a Remote Desktop session to %s:%d is open." % (watcher.host, watcher.port))
+        if not watcher.active:
+            log("No Remote Desktop session: sleeping until one starts.")
 
     def send(state):
         nonlocal seq
@@ -207,6 +229,12 @@ def main():
                 last_error = str(e)
             return False
 
+    def release():
+        """Let go of everything on the PC now, rather than after its timeout."""
+        for _ in range(3):
+            try_send(NEUTRAL)
+
+    source = None              # opened only while forwarding
     last_state = None          # None: nothing sent yet, or the controller went away
     last_send = float("-inf")
     last_change = time.monotonic()
@@ -217,30 +245,52 @@ def main():
     interval = active_interval
     try:
         while True:
-            state = source.read()
             now = time.monotonic()
-            if source.connected:
-                changed = state != last_state
-                if changed:
-                    last_change = now
-                # half an interval of slack, so keepalives land on a poll instead of one late
-                if changed or now - last_send >= keepalive - interval / 2:
-                    try_send(state)
-                    sent += 1
-                    last_send = now
-                    if a.show and changed and now - last_show >= 0.1:
-                        log(state.describe())
-                        last_show = now
-                last_state = state
-                interval = idle_interval if now - last_change >= cfg.idle_after_s else active_interval
+            if watcher is not None and not watcher.active:
+                if source is not None:  # the session just ended
+                    if last_state is not None:
+                        release()
+                        last_state = None
+                    source.close()
+                    source = None
+                    log("Remote Desktop session ended: sleeping until the next one.")
+                    # Start afresh: pygame cannot be unloaded, and a new process sleeps in
+                    # ~16 MB instead of ~83 MB. Same process id, so Ctrl+C and launchd still work.
+                    watcher.stop()
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+                interval = RDP_CHECK_INTERVAL / 4  # notice a new session within ~0.5 s of the check
             else:
-                if last_state is not None:  # controller just went away: release on the PC now
-                    for _ in range(3):
-                        try_send(NEUTRAL)
-                    last_state = None
-                interval = NO_CONTROLLER_INTERVAL
+                if source is None:
+                    if watcher is not None:
+                        log("Remote Desktop session open: forwarding the controller.")
+                    source = FakeSource() if a.fake else PygameSource()
+                    if a.fake:
+                        log("Source: fake input")
+                state = source.read()
+                now = time.monotonic()
+                if source.connected:
+                    changed = state != last_state
+                    if changed:
+                        last_change = now
+                        if activity is not None:
+                            activity.declare(now)
+                    # half an interval of slack, so keepalives land on a poll instead of one late
+                    if changed or now - last_send >= keepalive - interval / 2:
+                        try_send(state)
+                        sent += 1
+                        last_send = now
+                        if a.show and changed and now - last_show >= 0.1:
+                            log(state.describe())
+                            last_show = now
+                    last_state = state
+                    interval = idle_interval if now - last_change >= cfg.idle_after_s else active_interval
+                else:
+                    if last_state is not None:  # controller just went away: release on the PC now
+                        release()
+                        last_state = None
+                    interval = NO_CONTROLLER_INTERVAL
             if a.show and now - stats_t >= 5.0:
-                log("(%.0f packets/s, polling at %.0f Hz)" % (sent / (now - stats_t), 1 / interval))
+                log("(%.0f packets/s, polling at %.1f Hz)" % (sent / (now - stats_t), 1 / interval))
                 sent, stats_t = 0, now
             next_t += interval
             delay = next_t - time.monotonic()
@@ -251,15 +301,12 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        # Tell the receiver to let go now rather than after its timeout.
-        for _ in range(3):
-            try:
-                send(NEUTRAL)
-            except OSError:
-                pass
-        source.close()
-        log("Stopped; sent neutral state.")
-
+        if watcher is not None:
+            watcher.stop()
+        if source is not None:
+            release()
+            source.close()
+        log("Stopped." + (" Sent neutral state." if source is not None else ""))
 
 if __name__ == "__main__":
     main()

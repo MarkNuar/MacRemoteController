@@ -18,7 +18,9 @@ pad, so it works in every game and app, including Unreal Engine.
 
 - Low latency: the controller is read 120 times a second, and every change goes out on the next read.
 - Little traffic: about 17 KB/s while you play, about 3 KB/s while idle.
-- Light on the Mac: about 3% of one CPU core while you play, less while the controller is untouched. With no controller connected, it checks for one twice a second and sends nothing.
+- Only active when needed: the sender sleeps until Windows App opens a Remote Desktop session to the PC, and goes back to sleep when the session ends.
+- Light on the Mac: about 3% of one CPU core while you play, less while the controller is untouched, close to nothing while asleep.
+- Lets the Mac sleep normally: it never holds the Mac awake, but controller input counts as activity, like a key press, so the Mac stays awake while you play.
 - Safe failure: if packets stop for 250 ms, the PC releases every button and stick.
 - Packets are signed with a shared key. Forged, replayed and out-of-order packets are dropped.
 - The sender keeps reading the controller while Windows App has focus.
@@ -86,16 +88,22 @@ Run the receiver **inside the RDP session** (not at the PC's physical console), 
 
 Check the pad on the PC with Win+R → `joy.cpl`, or a web gamepad tester.
 
-Stopping the sender (Ctrl+C) releases all inputs on the PC at once. If the network or the
-sender dies, the receiver releases them after 250 ms. You can connect or disconnect the
-controller while the sender runs.
+The sender sleeps until it sees a Remote Desktop connection from this Mac to the PC
+(`host`, port 3389). It then forwards the controller, and goes back to sleep within about
+2 seconds after the session ends. While asleep it reads no controller and sends nothing.
+
+Stopping the sender (Ctrl+C), ending the session, or turning the controller off all release
+every input on the PC at once. If the network or the sender dies, the receiver releases them
+after 250 ms. You can connect or disconnect the controller while the sender runs.
 
 ## Start automatically
 
 Each side has an `autostart.py` with the commands `install`, `uninstall`, `status` and `show`
 (`show` prints what would be installed).
 
-**Mac**: a LaunchAgent starts the sender at login and restarts it if it exits.
+**Mac**: a LaunchAgent starts the sender at login and restarts it if it exits. Combined with
+the Remote Desktop check, the controller then works whenever you are connected to the PC,
+with nothing to start by hand.
 
 ```bash
 python3 mac/autostart.py install
@@ -122,6 +130,7 @@ press Win+R, type `shell:startup`, and place a shortcut to `windows\start_receiv
 |---|---|
 | `python3 mac/sender.py --fake` | sends a moving test pattern; no controller or pygame needed |
 | `python3 mac/sender.py --show` | also prints the controller state and the packet rate |
+| `python3 mac/sender.py --always` | forwards even without a Remote Desktop session (`--fake` implies this) |
 | `python windows\receiver.py --dry-run` | prints what arrives instead of driving a pad; runs on any OS |
 | `python3 -m unittest -v` | protocol tests (standard library only) |
 
@@ -143,6 +152,9 @@ The `probes/` folder has two standalone checks for a new setup:
 | `rate_hz` | `120` | how often the sender reads the controller; changes are sent on the next read |
 | `keepalive_hz` | `20` | sender's packet rate while nothing changes |
 | `idle_after_s` | `10` | after the controller has been untouched this long, the sender reads it less often |
+| `require_rdp` | `true` | sender only forwards while a Remote Desktop session to the PC is open |
+| `rdp_host` | same as `host` | address Windows App connects to; set it to the gateway's address if your company uses a Remote Desktop gateway |
+| `rdp_port` | `3389` | Remote Desktop port; usually `443` through a gateway |
 | `idle_rate_hz` | `40` | how often the sender reads the controller while idle; the first input after a pause can take up to 25 ms longer; set it equal to `rate_hz` to turn idle mode off |
 | `timeout_ms` | `250` | receiver releases all inputs after this long without a valid packet |
 | `max_clock_skew_s` | `10` | receiver drops packets whose timestamp is further than this from its own clock; `0` disables |
@@ -176,13 +188,14 @@ Every 5 seconds, the receiver logs how many packets it dropped and why.
 | `bad HMAC (wrong key?)` | The two `config.json` files have different keys. |
 | `stale: clock differs by …` | One machine's clock is wrong. Fix it, or raise or disable `max_clock_skew_s`. |
 | `another sender is active` | A second sender is running, for example the autostart copy plus a manual one. Stop one. |
+| Sender stays on `No Remote Desktop session` while you are connected | Run `netstat -an -p tcp \| grep ESTABLISHED` while connected and look for the PC's address. If Windows App goes through a gateway (port 443), set `rdp_host` and `rdp_port` to it. Or set `require_rdp` to `false`. |
 | Sender finds no controller, or input stops when another app has focus | Allow your terminal (or Python, for the LaunchAgent) under System Settings → Privacy & Security → Input Monitoring, then restart it. |
 | `Could not create the virtual pad` | The ViGEmBus driver is not installed. |
 
 ## Project layout
 
 ```
-mac/        sender.py, autostart.py, start_sender.command, requirements.txt
+mac/        sender.py, session.py, autostart.py, start_sender.command, requirements.txt
 windows/    receiver.py, autostart.py, start_receiver.bat, requirements.txt
 shared/     protocol.py (packet format and validation), config.py, console.py
 tests/      protocol tests

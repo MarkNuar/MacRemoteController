@@ -24,6 +24,9 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
 - `windows/autostart.py`: Task Scheduler task via `schtasks /XML` (not PowerShell, which
   company policy often blocks). Triggers: logon + RDP RemoteConnect; IgnoreNew so one
   copy only; runs pythonw.exe, logs to `%LOCALAPPDATA%\MacRemoteController\`.
+- `mac/session.py`: `RdpWatcher` (background thread, `netstat -an -p tcp` every 2 s,
+  ESTABLISHED to `rdp_host`:`rdp_port`) and `UserActivity` (`caffeinate -u -t 1`, at most
+  every 30 s on controller input). Tested in `tests/test_session.py`.
 - `mac/start_sender.command`, `windows/start_receiver.bat`: double-click launchers.
 - `probes/`: the stand-alone UDP and virtual-pad checks run before building.
 
@@ -59,6 +62,15 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
   know, SDL2 falls back to 1 ms polling while joysticks are open.
 - Keepalive check has half a poll interval of slack, so it lands on the nearest poll
   (otherwise 20 Hz keepalive on a 40 Hz poll would come out at ~13 Hz).
+- RDP gating (`require_rdp`, default on): the sender sleeps (no pygame, nothing sent) until
+  an RDP TCP connection to the PC is ESTABLISHED. On the real setup Windows App connects
+  directly to the PC on 3389 over the VPN (no gateway), verified with netstat 2026-12-17.
+  When a session ends the sender releases inputs and re-execs itself (`os.execv`), because
+  pygame cannot be unloaded: asleep it uses ~16 MB instead of ~83 MB.
+- Sleep: SDL holds a PreventUserIdleDisplaySleep assertion by default ("Python using
+  SDL_DisableScreenSaver"); `SDL_VIDEO_ALLOW_SCREENSAVER=1` removes it. Instead, controller
+  input declares user activity, so the Mac sleeps on its normal idle timer after play.
+- `--log` also redirects file descriptors 1 and 2, so native SDL/macOS messages land in the log.
 - Validator: same session needs a higher seq; a new session takes over only after the
   current one has been silent for `timeout_ms` (prevents two senders fighting) and
   only if its timestamp is newer, unless nothing was accepted for `idle_reset`
