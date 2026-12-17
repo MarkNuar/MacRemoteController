@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from shared import config as config_mod  # noqa: E402
 from shared.console import log, setup as setup_output  # noqa: E402
 from shared.protocol import BUTTONS, NEUTRAL, PadState, encode, key_from_config, new_session_id  # noqa: E402
-from mac.session import RDP_CHECK_INTERVAL, RdpWatcher, UserActivity  # noqa: E402
+from mac.session import RDP_CHECK_INTERVAL, RdpWatcher, UserActivity, hide_from_dock  # noqa: E402
 
 NO_CONTROLLER_INTERVAL = 0.5  # seconds between polls while no controller is connected
 
@@ -73,9 +73,8 @@ class PygameSource:
 
     def __init__(self):
         # Must be set before SDL starts: keep receiving input while another app
-        # (Windows App) has focus, and do not show a Dock icon.
+        # (Windows App) has focus.
         os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
-        os.environ["SDL_MAC_BACKGROUND_APP"] = "1"
         # SDL otherwise blocks display sleep for as long as it runs (it assumes a game window).
         os.environ["SDL_VIDEO_ALLOW_SCREENSAVER"] = "1"
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -87,6 +86,8 @@ class PygameSource:
         self.pg = pygame
         self.ctl = controller
         pygame.display.init()  # needed to pump events; no window is opened
+        if sys.platform == "darwin" and not hide_from_dock():
+            log("Could not hide Python from the Dock (harmless).")
         controller.init()
         self.pad = None
         self.name = "no controller"

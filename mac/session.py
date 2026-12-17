@@ -1,6 +1,8 @@
 """Mac-side helpers: is a Remote Desktop session open, and keeping the Mac awake while playing."""
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import socket
 import subprocess
 import threading
@@ -92,3 +94,27 @@ class UserActivity:
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             self.proc = None
+
+
+def hide_from_dock() -> bool:
+    """Turn this process into a background helper app: no Dock icon, no menu bar.
+
+    SDL's video setup (needed to read the controller) registers Python as a regular app,
+    which puts it in the Dock. Calls [NSApp setActivationPolicy:Accessory] through the
+    Objective-C runtime, so no extra package is needed. Returns False if it failed.
+    """
+    try:
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        get_app = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        set_policy = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(
+            ("objc_msgSend", objc))
+        app = get_app(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        if not app:
+            return False
+        return bool(set_policy(app, objc.sel_registerName(b"setActivationPolicy:"), 1))  # 1 = Accessory
+    except (OSError, AttributeError, TypeError):
+        return False

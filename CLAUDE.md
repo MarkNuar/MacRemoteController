@@ -70,6 +70,10 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
 - Sleep: SDL holds a PreventUserIdleDisplaySleep assertion by default ("Python using
   SDL_DisableScreenSaver"); `SDL_VIDEO_ALLOW_SCREENSAVER=1` removes it. Instead, controller
   input declares user activity, so the Mac sleeps on its normal idle timer after play.
+- Dock icon: `pygame.display.init()` registers Python as a regular (Foreground) app with a
+  Dock icon, and the registration outlives the `execv` restart. `SDL_MAC_BACKGROUND_APP`
+  did not help; `session.hide_from_dock()` sets the NSApp activation policy to Accessory
+  via ctypes/libobjc right after display init (verified: lsappinfo type "UIElement").
 - `--log` also redirects file descriptors 1 and 2, so native SDL/macOS messages land in the log.
 - Validator: same session needs a higher seq; a new session takes over only after the
   current one has been silent for `timeout_ms` (prevents two senders fighting) and
