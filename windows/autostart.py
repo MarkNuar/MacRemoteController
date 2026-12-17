@@ -129,10 +129,29 @@ def status():
     if r.returncode != 0:
         print("Not installed.")
         return
+    # schtasks repeats the whole block once per trigger (logon + RDP reconnect): show it once.
+    seen = set()
     for line in r.stdout.splitlines():
-        if line.split(":")[0].strip() in ("Status", "Last Run Time", "Last Result", "Task To Run"):
-            print(line)
+        field, _, value = line.partition(":")
+        field, value = field.strip(), value.strip()
+        if field not in ("Status", "Last Run Time", "Last Result", "Task To Run") or field in seen:
+            continue
+        seen.add(field)
+        if field == "Last Result" and value in RESULT_CODES:
+            line += "  (%s)" % RESULT_CODES[value]
+        print(line)
     print("Log: %s" % LOG)
+
+
+# Task Scheduler result codes, as schtasks prints them (decimal).
+RESULT_CODES = {
+    "0": "last run ended normally",
+    "1": "last run ended with an error: see the log",
+    "267009": "running now",               # 0x41301 SCHED_S_TASK_RUNNING
+    "267011": "has not run yet",           # 0x41303 SCHED_S_TASK_HAS_NOT_RUN
+    "267014": "stopped by the user",       # 0x41306 SCHED_S_TASK_TERMINATED
+    "-1073741510": "closed with Ctrl+C or the window was closed",  # 0xC000013A
+}
 
 
 def main():
