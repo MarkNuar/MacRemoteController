@@ -180,6 +180,18 @@ retransmitted. The exact layout is documented in [`shared/protocol.py`](shared/p
 
 Every 5 seconds, the receiver logs how many packets it dropped and why.
 
+## Logs
+
+| | Started automatically | Started by hand |
+|---|---|---|
+| Mac sender | `~/Library/Logs/MacRemoteController/sender.log` | printed in the Terminal window |
+| Windows receiver | `%LOCALAPPDATA%\MacRemoteController\receiver.log` | printed in the console window |
+
+To follow the Mac log live: `tail -f ~/Library/Logs/MacRemoteController/sender.log`. On Windows,
+paste `%LOCALAPPDATA%\MacRemoteController` into the Explorer address bar to open the folder.
+`autostart.py status` on either side also prints the log path. Any run can write to a file
+with `--log FILE`.
+
 ## Troubleshooting
 
 | Symptom | Fix |

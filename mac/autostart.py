@@ -72,9 +72,13 @@ def status():
     if r.returncode != 0:
         print("Not installed.")
         return
+    seen = set()
     for line in r.stdout.splitlines():
         line = line.strip()
-        if line.startswith(("state =", "pid =", "last exit code =", "runs =")):
+        field = line.split(" =")[0]
+        # launchctl also prints nested "state =" lines for sub-sections: keep the first of each
+        if field in ("state", "pid", "last exit code", "runs") and field not in seen:
+            seen.add(field)
             print(line)
     print("Log: %s" % LOG)
 

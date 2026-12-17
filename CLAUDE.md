@@ -76,12 +76,20 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
   only if its timestamp is newer, unless nothing was accepted for `idle_reset`
   (recovers from clock jumps). `max_clock_skew_s` bounds replay after a receiver restart.
 
-## Not yet verified on the real setup
+## Verified on the real setup (2026-12-17)
 
-- That pygame-ce keeps receiving the Stadia controller's input while Windows App has
-  focus (`SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1` is set; macOS may also need Input
-  Monitoring permission for the terminal).
-- The end-to-end run with the real receiver and a game.
-- Both autostart scripts (written on the Mac; the Windows one was never run on Windows).
-  Open question: does the receiver started at logon keep working after an RDP
-  disconnect and reconnect?
+- Daily use works end to end: Stadia controller → game on the PC, including while
+  Windows App has focus (background input works with no extra macOS permission).
+- Mac LaunchAgent installed and running; the sender sleeps until the RDP session opens
+  and starts forwarding within ~2 s (seen in sender.log).
+- Windows scheduled task installed and running (`autostart.py status` → 267009, running).
+- The PC's copy of the code is a ZIP download (`MacRemoteController-main`), so it can lag
+  behind the repo; the receiver there may refuse config keys newer than its code.
+
+## Open items
+
+- The PC restarted at ~2 AM on 2026-12-17, probably nightly maintenance; the user is
+  asking IT. Diagnose with System event IDs 1074 (planned) vs 1001/41/6008 (crash).
+- Not yet observed: whether the receiver survives an RDP disconnect + reconnect (the
+  RemoteConnect trigger restarts it if not), and whether controller-only play keeps the
+  Mac awake past its idle timer (`caffeinate -u` on input).
