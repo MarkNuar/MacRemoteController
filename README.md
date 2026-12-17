@@ -188,3 +188,7 @@ shared/     protocol.py (packet format and validation), config.py, console.py
 tests/      protocol tests
 probes/     standalone network and virtual-pad checks
 ```
+
+## License
+
+[MIT](LICENSE)
