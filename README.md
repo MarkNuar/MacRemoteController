@@ -18,6 +18,7 @@ pad, so it works in every game and app, including Unreal Engine.
 
 - Low latency: the controller is read 120 times a second, and every change goes out on the next read.
 - Little traffic: about 17 KB/s while you play, about 3 KB/s while idle.
+- Light on the Mac: about 3% of one CPU core while you play, less while the controller is untouched. With no controller connected, it checks for one twice a second and sends nothing.
 - Safe failure: if packets stop for 250 ms, the PC releases every button and stick.
 - Packets are signed with a shared key. Forged, replayed and out-of-order packets are dropped.
 - The sender keeps reading the controller while Windows App has focus.
@@ -141,6 +142,8 @@ The `probes/` folder has two standalone checks for a new setup:
 | `bind` | `0.0.0.0` | address the receiver listens on |
 | `rate_hz` | `120` | how often the sender reads the controller; changes are sent on the next read |
 | `keepalive_hz` | `20` | sender's packet rate while nothing changes |
+| `idle_after_s` | `10` | after the controller has been untouched this long, the sender reads it less often |
+| `idle_rate_hz` | `40` | how often the sender reads the controller while idle; the first input after a pause can take up to 25 ms longer; set it equal to `rate_hz` to turn idle mode off |
 | `timeout_ms` | `250` | receiver releases all inputs after this long without a valid packet |
 | `max_clock_skew_s` | `10` | receiver drops packets whose timestamp is further than this from its own clock; `0` disables |
 

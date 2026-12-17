@@ -52,6 +52,13 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
 - Full state in every packet; no retransmission or acks; one-way traffic only.
 - 120 Hz poll with send-on-change and a 20 Hz keepalive (chosen over a flat 60 Hz:
   same bandwidth concern solved without adding latency). Both rates are configurable.
+- Power saving (sender): after `idle_after_s` (10) with no change, poll at `idle_rate_hz`
+  (40; the first input after a pause can arrive up to 25 ms later); with no controller,
+  poll at 2 Hz and send nothing. Measured on the Mac with the Stadia pad untouched:
+  2.8% of a core at 120 Hz vs 1.8% at 40 Hz. Not using SDL event waiting: as far as we
+  know, SDL2 falls back to 1 ms polling while joysticks are open.
+- Keepalive check has half a poll interval of slack, so it lands on the nearest poll
+  (otherwise 20 Hz keepalive on a 40 Hz poll would come out at ~13 Hz).
 - Validator: same session needs a higher seq; a new session takes over only after the
   current one has been silent for `timeout_ms` (prevents two senders fighting) and
   only if its timestamp is newer, unless nothing was accepted for `idle_reset`

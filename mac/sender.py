@@ -7,6 +7,12 @@
 
 The controller is polled at rate_hz (default 120). A packet goes out on the next
 poll after any change, and at keepalive_hz (default 20) while nothing changes.
+
+To save power, polling slows down when there is nothing to do:
+  * controller untouched for idle_after_s (default 10): poll at idle_rate_hz (default 40),
+    back to rate_hz as soon as anything changes;
+  * no controller connected: check for one twice a second and send nothing
+    (the receiver then releases all inputs).
 """
 from __future__ import annotations
 
@@ -24,10 +30,14 @@ from shared import config as config_mod  # noqa: E402
 from shared.console import log, setup as setup_output  # noqa: E402
 from shared.protocol import BUTTONS, NEUTRAL, PadState, encode, key_from_config, new_session_id  # noqa: E402
 
+NO_CONTROLLER_INTERVAL = 0.5  # seconds between polls while no controller is connected
+
+
 class FakeSource:
     """Moving pattern: left stick circles, A blinks, RT ramps, D-pad cycles."""
 
     name = "fake input"
+    connected = True
 
     def __init__(self):
         self.t0 = time.monotonic()
@@ -69,6 +79,7 @@ class PygameSource:
         self.pad = None
         self.name = "no controller"
         self.next_scan = 0.0
+        self.waiting_logged = False
         P = pygame
         self.button_map = [
             (P.CONTROLLER_BUTTON_A, BUTTONS["A"]),
@@ -92,7 +103,7 @@ class PygameSource:
         if self.pad is not None:
             if self.pad.attached():
                 return
-            log("Controller disconnected: %s (sending neutral state)" % self.name)
+            log("Controller disconnected: %s (released inputs; not sending until one connects)" % self.name)
             self.pad = None
             self.name = "no controller"
         now = time.monotonic()
@@ -104,7 +115,15 @@ class PygameSource:
                 self.pad = self.ctl.Controller(i)
                 self.name = self.pad.name
                 log("Controller connected: %s" % self.name)
+                self.waiting_logged = False
                 return
+        if not self.waiting_logged:
+            log("Waiting for a controller (not sending meanwhile).")
+            self.waiting_logged = True
+
+    @property
+    def connected(self) -> bool:
+        return self.pad is not None
 
     def read(self) -> PadState:
         self.pg.event.get()  # pump SDL so device state and hot-plug are updated
@@ -153,7 +172,8 @@ def main():
     host = a.host or cfg.host
     if not host:
         raise SystemExit("No receiver host: set 'host' in config.json or pass --host.")
-    interval = 1.0 / cfg.rate_hz
+    active_interval = 1.0 / cfg.rate_hz
+    idle_interval = 1.0 / min(cfg.idle_rate_hz, cfg.rate_hz)
     keepalive = 1.0 / cfg.keepalive_hz
     if keepalive * 1000 >= cfg.timeout_ms / 2:
         log("Warning: keepalive_hz=%g leaves fewer than 2 packets per %d ms timeout window."
@@ -163,43 +183,64 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     session = new_session_id()
     seq = 0
-    log("Sending to %s:%d, polling at %g Hz, keepalive %g Hz, source: %s. Ctrl+C to stop."
-          % (host, cfg.port, cfg.rate_hz, cfg.keepalive_hz, source.name))
+    log("Sending to %s:%d, polling at %g Hz (%g Hz after %g s idle), keepalive %g Hz, source: %s. Ctrl+C to stop."
+        % (host, cfg.port, cfg.rate_hz, cfg.idle_rate_hz, cfg.idle_after_s, cfg.keepalive_hz, source.name))
 
     def send(state):
         nonlocal seq
         seq += 1
         sock.sendto(encode(key, session, seq, state), (host, cfg.port))
 
-    last_state = None
-    last_send = float("-inf")
-    last_show = 0.0
     last_error = ""
+
+    def try_send(state):
+        nonlocal last_error
+        try:
+            send(state)
+            if last_error:
+                log("Sending again.")
+                last_error = ""
+            return True
+        except OSError as e:  # e.g. VPN down; keep trying
+            if str(e) != last_error:
+                log("Send failed: %s (will keep retrying)" % e)
+                last_error = str(e)
+            return False
+
+    last_state = None          # None: nothing sent yet, or the controller went away
+    last_send = float("-inf")
+    last_change = time.monotonic()
+    last_show = 0.0
     sent = 0
     stats_t = time.monotonic()
     next_t = time.monotonic()
+    interval = active_interval
     try:
         while True:
             state = source.read()
             now = time.monotonic()
-            if state != last_state or now - last_send >= keepalive:
-                try:
-                    send(state)
+            if source.connected:
+                changed = state != last_state
+                if changed:
+                    last_change = now
+                # half an interval of slack, so keepalives land on a poll instead of one late
+                if changed or now - last_send >= keepalive - interval / 2:
+                    try_send(state)
                     sent += 1
-                    if last_error:
-                        log("Sending again.")
-                        last_error = ""
-                except OSError as e:  # e.g. VPN down; keep trying
-                    if str(e) != last_error:
-                        log("Send failed: %s (will keep retrying)" % e)
-                        last_error = str(e)
-                if a.show and state != last_state and now - last_show >= 0.1:
-                    log(state.describe())
-                    last_show = now
+                    last_send = now
+                    if a.show and changed and now - last_show >= 0.1:
+                        log(state.describe())
+                        last_show = now
                 last_state = state
-                last_send = now
+                interval = idle_interval if now - last_change >= cfg.idle_after_s else active_interval
+            else:
+                if last_state is not None:  # controller just went away: release on the PC now
+                    for _ in range(3):
+                        try_send(NEUTRAL)
+                    last_state = None
+                interval = NO_CONTROLLER_INTERVAL
             if a.show and now - stats_t >= 5.0:
-                log("(%.0f packets/s)" % (sent / (now - stats_t)))
+                log("(%.0f packets/s, polling at %.0f Hz)" % (sent / (now - stats_t), 1 / interval))
                 sent, stats_t = 0, now
             next_t += interval
             delay = next_t - time.monotonic()

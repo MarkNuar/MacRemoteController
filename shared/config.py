@@ -18,6 +18,8 @@ class Config:
     bind: str = "0.0.0.0"          # receiver listen address
     rate_hz: float = 120.0         # sender: controller poll rate; changes are sent on the next poll
     keepalive_hz: float = 20.0     # sender: resend rate while nothing changes
+    idle_after_s: float = 10.0     # sender: poll more slowly after the controller is untouched this long
+    idle_rate_hz: float = 40.0     # sender: poll rate while idle; set equal to rate_hz to disable
     timeout_ms: int = 250          # receiver: release all inputs after this much silence
     max_clock_skew_s: float = 10.0  # receiver: drop packets whose clock differs more; 0 disables
 
