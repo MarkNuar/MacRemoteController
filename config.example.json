@@ -1,0 +1,9 @@
+{
+  "host": "10.0.0.42",
+  "port": 45000,
+  "key": "replace-with-output-of: python3 -c \"import secrets; print(secrets.token_hex(32))\"",
+  "rate_hz": 120,
+  "keepalive_hz": 20,
+  "timeout_ms": 250,
+  "max_clock_skew_s": 10
+}
