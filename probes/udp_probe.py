@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """UDP reachability probe: does UDP traffic reach the office PC over the VPN?
 
-Standard library only. Run the listener on the Windows PC, then the sender on the Mac.
+Standard library only. Run the listener on the receiver PC, then the sender on the sender machine.
 
   Windows:  python udp_probe.py listen [--port 45000]
-  Mac:      python3 udp_probe.py send <pc-ip> [--port 45000] [--seconds 10] [--rate 120]
+  Sender:   python3 udp_probe.py send <pc-ip> [--port 45000] [--seconds 10] [--rate 120]
 
 The sender sends numbered packets at the gamepad rate (120 Hz by default).
 The listener counts them, reports loss and reordering, and echoes each one back.
-The echo is only extra information: the forwarder needs Mac -> PC traffic only,
+The echo is only extra information: the forwarder needs sender -> PC traffic only,
 so a working forward path with no echoes is still a pass.
 
 If nothing arrives, first allow inbound UDP on the port in Windows Defender Firewall
@@ -151,7 +151,7 @@ def main():
     sub = p.add_subparsers(dest="mode", required=True)
     pl = sub.add_parser("listen", help="run on the Windows PC")
     pl.add_argument("--port", type=int, default=45000)
-    ps = sub.add_parser("send", help="run on the Mac")
+    ps = sub.add_parser("send", help="run on the sender machine")
     ps.add_argument("host")
     ps.add_argument("--port", type=int, default=45000)
     ps.add_argument("--seconds", type=float, default=10.0)

@@ -1,6 +1,6 @@
 """Virtual gamepad probe: is a ViGEm Xbox 360 pad visible inside this RDP session?
 
-Run this on the Windows PC, *inside* the RDP session (Windows App on the Mac):
+Run this on the Windows PC, *inside* the RDP session (opened from the sender machine):
 
   pip install vgamepad          (its installer also offers to install ViGEmBus)
   python vpad_probe.py [--seconds 30]

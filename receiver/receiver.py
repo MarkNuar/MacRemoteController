@@ -1,7 +1,7 @@
-"""Receive controller state from the Mac and drive a virtual Xbox 360 pad.
+"""Receive controller state from the sender and drive a virtual Xbox 360 pad.
 
-  python windows\\receiver.py             # real virtual pad (vgamepad + ViGEmBus)
-  python windows\\receiver.py --dry-run   # just print what arrives; works on any OS
+  python receiver\\receiver.py             # real virtual pad (vgamepad + ViGEmBus)
+  python receiver\\receiver.py --dry-run   # just print what arrives; works on any OS
 
 Run it inside the RDP session. If no valid packet arrives for timeout_ms
 (default 250), every button, trigger and stick is released.
@@ -46,7 +46,7 @@ class VGamepadSink:
         try:
             import vgamepad as vg
         except ImportError:
-            raise SystemExit("vgamepad is not installed: pip install -r windows\\requirements.txt")
+            raise SystemExit("vgamepad is not installed: pip install -r receiver\\requirements.txt")
         for name, bit in BUTTONS.items():
             if vg.XUSB_BUTTON["XUSB_GAMEPAD_" + name] != bit:
                 raise SystemExit("vgamepad button value mismatch for %s" % name)

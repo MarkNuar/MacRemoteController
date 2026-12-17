@@ -2,46 +2,58 @@
 
 ## What this is
 
-A gamepad forwarder: a controller on the user's Mac drives a virtual Xbox 360 pad on
-their office Windows PC. The Mac reaches the PC over a corporate VPN, and the user
-works on the PC through Windows App (RDP). Use cases include Unreal Engine, but the
-pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine plugin.
+RemotePad (formerly MacRemoteController): a gamepad forwarder. A controller on the
+sender machine (macOS or Windows) drives a virtual Xbox 360 pad on a Windows PC that
+the user works on through Remote Desktop. The receiver is always Windows (it runs inside
+the RDP session and needs ViGEmBus). The pad must work system-wide (XInput), so it is a
+ViGEmBus device, not an engine plugin. The author's own setup: Mac sender, office PC
+over a corporate VPN, Windows App as the RDP client; use cases include Unreal Engine.
 
 ## Layout
 
-- `mac/sender.py`: reads the controller with pygame-ce (SDL GameController mapping),
-  polls at `rate_hz`, sends on change plus a `keepalive_hz` heartbeat. `--fake`, `--show`.
-- `windows/receiver.py`: validates packets, drives vgamepad `VX360Gamepad`, releases
+- `sender/sender.py`: reads the controller with pygame-ce (SDL GameController mapping),
+  polls at `rate_hz`, sends on change plus a `keepalive_hz` heartbeat. `--fake`, `--show`, `--always`.
+- `sender/session.py`: OS-independent parts. `platform()` picks `platform_mac` or
+  `platform_win` (None elsewhere); `RdpWatcher` (background thread, every 2 s, calls the
+  platform's `connection_open(ip, port)`); `UserActivity` (rate limit, 30 s).
+- `sender/platform_mac.py`: `netstat -an -p tcp` parsing, `Activity` (`caffeinate -u -t 1`),
+  `hide_from_dock()` (via `after_display_init`).
+- `sender/platform_win.py`: `GetTcpTable` via ctypes (not netstat: its state names are
+  localized), `Activity` (SendInput zero mouse move: resets sleep, display and lock timers;
+  gamepad input does not count as activity on Windows).
+- `sender/autostart.py`: macOS LaunchAgent `local.remotepad.sender` (KeepAlive, logs to
+  `~/Library/Logs/RemotePad/`) or Windows task `RemotePad sender` (logon trigger only).
+  Uses the interpreter that runs it (`sys.executable`; pythonw.exe on Windows).
+- `receiver/receiver.py`: validates packets, drives vgamepad `VX360Gamepad`, releases
   all inputs after `timeout_ms` of silence. `--dry-run` prints instead (any OS).
+- `receiver/autostart.py`: task `RemotePad receiver`, triggers logon + RDP RemoteConnect.
+- `shared/winsched.py`: Task Scheduler via `schtasks /XML` (not PowerShell, which company
+  policy often blocks); IgnoreNew so one copy only; runs pythonw.exe, logs to
+  `%LOCALAPPDATA%\RemotePad\`. Status de-duplicates fields and decodes result codes.
+- Both `install` commands remove the pre-rename autostart (`local.macremotecontroller.sender`,
+  `MacRemoteController receiver`).
 - `shared/protocol.py`: packet format, HMAC, `Validator` (replay/order/session rules).
   The docstring at the top is the spec; keep it in sync.
 - `shared/config.py`: loads `config.json` (git-ignored); `config.example.json` is the template.
-- `tests/test_protocol.py`: `python3 -m unittest -v` from the repo root.
 - `shared/console.py`: timestamped output; `--log FILE` redirects stdout/stderr (needed
   under pythonw.exe and launchd, which have no console).
-- `mac/autostart.py`: LaunchAgent (`install|uninstall|status|show`), KeepAlive, logs to
-  `~/Library/Logs/MacRemoteController/`. Uses the interpreter that runs it (`sys.executable`).
-- `windows/autostart.py`: Task Scheduler task via `schtasks /XML` (not PowerShell, which
-  company policy often blocks). Triggers: logon + RDP RemoteConnect; IgnoreNew so one
-  copy only; runs pythonw.exe, logs to `%LOCALAPPDATA%\MacRemoteController\`.
-- `mac/session.py`: `RdpWatcher` (background thread, `netstat -an -p tcp` every 2 s,
-  ESTABLISHED to `rdp_host`:`rdp_port`) and `UserActivity` (`caffeinate -u -t 1`, at most
-  every 30 s on controller input). Tested in `tests/test_session.py`.
-- `mac/start_sender.command`, `windows/start_receiver.bat`: double-click launchers.
+- `tests/`: `python3 -m unittest -v` from the repo root. Both platform modules are tested
+  on any OS (Windows parts with a synthetic TCP table and fixed-width ctypes structs).
+- `sender/start_sender.command`, `sender/start_sender.bat`, `receiver/start_receiver.bat`: launchers.
 - `probes/`: the stand-alone UDP and virtual-pad checks run before building.
 
 ## Constraints
 
-- The Mac has **Python 3.9** (Xcode's). Keep all code 3.9-compatible: no `match`, no
-  `X | Y` type unions at runtime, no `tomllib` (that is why config is JSON).
-- `shared/` and the tests use the standard library only. pygame-ce is imported only in
-  the real sender path, vgamepad only in the real receiver path, so `--fake` and
-  `--dry-run` need neither.
-- Scripts are run by path (`python3 mac/sender.py`), so each inserts the repo root
+- The author's Mac has **Python 3.9** (Xcode's). Keep all code 3.9-compatible: no `match`,
+  no `X | Y` type unions at runtime, no `tomllib` (that is why config is JSON).
+- `shared/`, the platform modules and the tests use the standard library only. pygame-ce
+  is imported only in the real sender path, vgamepad only in the real receiver path, so
+  `--fake` and `--dry-run` need neither.
+- Scripts are run by path (`python3 sender/sender.py`), so each inserts the repo root
   into `sys.path`.
-- Never commit `config.json`; it holds the shared key.
+- Never commit `config.json`; it holds the shared key. The repo is public.
 
-## Facts established on the real setup (2026-12-17)
+## Facts established on the real setup (macOS sender, 2026-12-17)
 
 - UDP 45000 from Mac to PC passes the VPN: 1200/1200 packets at 120 Hz, 0% loss, but
   7 reordered, so dropping out-of-order packets matters. The PC sees the Mac's VPN
@@ -65,14 +77,16 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
 - RDP gating (`require_rdp`, default on): the sender sleeps (no pygame, nothing sent) until
   an RDP TCP connection to the PC is ESTABLISHED. On the real setup Windows App connects
   directly to the PC on 3389 over the VPN (no gateway), verified with netstat 2026-12-17.
-  When a session ends the sender releases inputs and re-execs itself (`os.execv`), because
-  pygame cannot be unloaded: asleep it uses ~16 MB instead of ~83 MB.
+  When a session ends the sender releases inputs and, on macOS, re-execs itself (`os.execv`),
+  because pygame cannot be unloaded: asleep it uses ~16 MB instead of ~83 MB. Not on Windows:
+  there execv spawns a new pid, so Task Scheduler would lose track of the running copy and
+  IgnoreNew would no longer prevent a second one; it calls `pygame.quit()` and keeps running.
 - Sleep: SDL holds a PreventUserIdleDisplaySleep assertion by default ("Python using
   SDL_DisableScreenSaver"); `SDL_VIDEO_ALLOW_SCREENSAVER=1` removes it. Instead, controller
   input declares user activity, so the Mac sleeps on its normal idle timer after play.
 - Dock icon: `pygame.display.init()` registers Python as a regular (Foreground) app with a
   Dock icon, and the registration outlives the `execv` restart. `SDL_MAC_BACKGROUND_APP`
-  did not help; `session.hide_from_dock()` sets the NSApp activation policy to Accessory
+  did not help; `platform_mac.hide_from_dock()` sets the NSApp activation policy to Accessory
   via ctypes/libobjc right after display init (verified: lsappinfo type "UIElement").
 - `--log` also redirects file descriptors 1 and 2, so native SDL/macOS messages land in the log.
 - Validator: same session needs a higher seq; a new session takes over only after the
@@ -80,7 +94,7 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
   only if its timestamp is newer, unless nothing was accepted for `idle_reset`
   (recovers from clock jumps). `max_clock_skew_s` bounds replay after a receiver restart.
 
-## Verified on the real setup (2026-12-17)
+## Verified on the real setup (macOS sender, 2026-12-17)
 
 - Daily use works end to end: Stadia controller → game on the PC, including while
   Windows App has focus (background input works with no extra macOS permission).
@@ -97,3 +111,10 @@ pad must work system-wide (XInput), so it is a ViGEmBus device, not an engine pl
 - Not yet observed: whether the receiver survives an RDP disconnect + reconnect (the
   RemoteConnect trigger restarts it if not), and whether controller-only play keeps the
   Mac awake past its idle timer (`caffeinate -u` on input).
+- Windows sender: written but never run on real hardware. First-run checklist: `--show`
+  sees the pad while the RDP client has focus; forwarding starts and stops with the
+  session (GetTcpTable check); `powercfg /requests` is empty while idle (SDL screensaver
+  hint) and the screen does not lock during controller-only play (SendInput); memory
+  after a session (no execv on Windows); `sender/autostart.py status` shows running.
+- Rename to RemotePad: repo rename on GitHub, local folder, and reinstalling both
+  autostarts (the old ones point at `mac/` and `windows/`, which no longer exist).

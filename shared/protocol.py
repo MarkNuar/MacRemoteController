@@ -1,4 +1,4 @@
-"""Wire protocol shared by the Mac sender and the Windows receiver.
+"""Wire protocol shared by the sender and the Windows receiver.
 
 Every packet carries the *full* controller state, so a lost packet is simply
 replaced by the next one; nothing is retransmitted.

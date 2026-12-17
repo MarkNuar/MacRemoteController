@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Read a game controller on the Mac and send its state to the Windows receiver.
+"""Read a game controller on this computer (macOS or Windows) and send its state to the
+receiver on the Windows PC.
 
-  python3 mac/sender.py            # real controller (pygame-ce)
-  python3 mac/sender.py --fake     # synthetic input, no controller or pygame needed
-  python3 mac/sender.py --show     # also print the state as it changes
-  python3 mac/sender.py --always   # forward even without a Remote Desktop session
+  python3 sender/sender.py            # real controller (pygame-ce)
+  python3 sender/sender.py --fake     # synthetic input, no controller or pygame needed
+  python3 sender/sender.py --show     # also print the state as it changes
+  python3 sender/sender.py --always   # forward even without a Remote Desktop session
 
-With require_rdp (the default), the sender sleeps until Windows App has a Remote
-Desktop connection to the PC open: it checks every 2 s, does not touch the controller
-and sends nothing meanwhile. --fake and --always skip this check.
+With require_rdp (the default), the sender sleeps until a Remote Desktop client
+(Windows App, Remote Desktop Connection) has a connection to the PC open: it checks
+every 2 s, does not touch the controller and sends nothing meanwhile. --fake and
+--always skip this check. On Windows, run it with `py` or `python` instead of python3.
 
 The controller is polled at rate_hz (default 120). A packet goes out on the next
 poll after any change, and at keepalive_hz (default 20) while nothing changes.
@@ -19,9 +21,9 @@ To save power, polling slows down when there is nothing to do:
   * no controller connected: check for one twice a second and send nothing
     (the receiver then releases all inputs).
 
-The sender never keeps the Mac awake by itself. While you use the controller, it
-tells macOS you are active (like a key press, at most every 30 s), so the Mac sleeps
-on its normal timer once you stop playing.
+The sender never keeps the computer awake by itself. While you use the controller, it
+tells the system you are active (like a key press, at most every 30 s), so the computer
+sleeps and locks on its normal timer once you stop playing.
 """
 from __future__ import annotations
 
@@ -38,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from shared import config as config_mod  # noqa: E402
 from shared.console import log, setup as setup_output  # noqa: E402
 from shared.protocol import BUTTONS, NEUTRAL, PadState, encode, key_from_config, new_session_id  # noqa: E402
-from mac.session import RDP_CHECK_INTERVAL, RdpWatcher, UserActivity, hide_from_dock  # noqa: E402
+from sender.session import RDP_CHECK_INTERVAL, RdpWatcher, UserActivity, platform  # noqa: E402
 
 NO_CONTROLLER_INTERVAL = 0.5  # seconds between polls while no controller is connected
 
@@ -73,7 +75,7 @@ class PygameSource:
 
     def __init__(self):
         # Must be set before SDL starts: keep receiving input while another app
-        # (Windows App) has focus.
+        # (the Remote Desktop client) has focus.
         os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
         # SDL otherwise blocks display sleep for as long as it runs (it assumes a game window).
         os.environ["SDL_VIDEO_ALLOW_SCREENSAVER"] = "1"
@@ -82,12 +84,13 @@ class PygameSource:
             import pygame
             from pygame._sdl2 import controller
         except ImportError:
-            raise SystemExit("pygame-ce is not installed: pip3 install -r mac/requirements.txt")
+            raise SystemExit("pygame-ce is not installed: python3 -m pip install -r sender/requirements.txt")
         self.pg = pygame
         self.ctl = controller
         pygame.display.init()  # needed to pump events; no window is opened
-        if sys.platform == "darwin" and not hide_from_dock():
-            log("Could not hide Python from the Dock (harmless).")
+        plat = platform()
+        if plat is not None:
+            plat.after_display_init(log)
         controller.init()
         self.pad = None
         self.name = "no controller"
@@ -182,6 +185,9 @@ def main():
     setup_output(a.log)
 
     signal.signal(signal.SIGTERM, _interrupt)
+    if hasattr(signal, "SIGBREAK"):  # Windows: Ctrl+Break, console closed
+        signal.signal(signal.SIGBREAK, _interrupt)
+    plat = platform()
     cfg = config_mod.load(a.config)
     key = key_from_config(cfg.key)
     host = a.host or cfg.host
@@ -199,9 +205,12 @@ def main():
     seq = 0
     watcher = None
     if cfg.require_rdp and not (a.fake or a.always):
-        watcher = RdpWatcher(cfg.rdp_host or host, cfg.rdp_port, log)
+        if plat is None:
+            raise SystemExit("The Remote Desktop check supports macOS and Windows only: "
+                             "pass --always or set require_rdp to false.")
+        watcher = RdpWatcher(cfg.rdp_host or host, cfg.rdp_port, log, plat.connection_open)
         watcher.start()
-    activity = None if a.fake else UserActivity()
+    activity = None if a.fake or plat is None else UserActivity(plat.Activity())
     log("Sending to %s:%d, polling at %g Hz (%g Hz after %g s idle), keepalive %g Hz. Ctrl+C to stop."
         % (host, cfg.port, cfg.rate_hz, cfg.idle_rate_hz, cfg.idle_after_s, cfg.keepalive_hz))
     if watcher is not None:
@@ -255,10 +264,13 @@ def main():
                     source.close()
                     source = None
                     log("Remote Desktop session ended: sleeping until the next one.")
-                    # Start afresh: pygame cannot be unloaded, and a new process sleeps in
-                    # ~16 MB instead of ~83 MB. Same process id, so Ctrl+C and launchd still work.
-                    watcher.stop()
-                    os.execv(sys.executable, [sys.executable] + sys.argv)
+                    if os.name == "posix":
+                        # Start afresh: pygame cannot be unloaded, and a new process sleeps in
+                        # ~16 MB instead of ~83 MB. Same process id, so Ctrl+C and launchd still work.
+                        # Not on Windows: there execv starts a new process, which Task Scheduler
+                        # would lose track of; pygame stays loaded instead (memory only).
+                        watcher.stop()
+                        os.execv(sys.executable, [sys.executable] + sys.argv)
                 interval = RDP_CHECK_INTERVAL / 4  # notice a new session within ~0.5 s of the check
             else:
                 if source is None:
