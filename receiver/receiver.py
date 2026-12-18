@@ -36,6 +36,7 @@ class DryRunSink:
         self.last_print = 0.0
 
     motors = RUMBLE_OFF
+    notifications = 0
 
     def enable_rumble(self, wake):
         pass  # no virtual pad, so no game can set vibration
@@ -67,6 +68,7 @@ class VGamepadSink:
             raise SystemExit("Could not create the virtual pad (is ViGEmBus installed?): %r" % e)
         self.buttons = [(bit, vg.XUSB_BUTTON(bit)) for bit in BUTTONS.values()]
         self.motors = RUMBLE_OFF  # set by ViGEm's thread, read by the main loop
+        self.notifications = 0    # how many times the game set vibration (for --show)
         self._wake = None
 
     def enable_rumble(self, wake):
@@ -77,6 +79,7 @@ class VGamepadSink:
     def _on_notification(self, client, target, large_motor, small_motor, led_number, user_data):
         # Runs on ViGEm's thread: store the state and wake the main loop, nothing more.
         self.motors = (large_motor, small_motor)
+        self.notifications += 1
         self._wake()
 
     def apply(self, state: PadState):
@@ -124,6 +127,8 @@ def main():
     ap.add_argument("--config", help="path to config.json (default: repository root)")
     ap.add_argument("--log", help="append output to this file instead of the console")
     ap.add_argument("--dry-run", action="store_true", help="print received states instead of driving a pad")
+    ap.add_argument("--show", action="store_true",
+                    help="log each vibration change and, every 5 s, rumble and packet counts")
     ap.add_argument("--test-rumble", action="store_true",
                     help="send a fixed vibration pattern to the sender instead of the game's")
     a = ap.parse_args()
@@ -150,6 +155,12 @@ def main():
     rumble_seq = 0
     peer = None
     shown_motors = RUMBLE_OFF
+    show_rumble = a.dry_run or a.test_rumble or a.show
+    last_rumble_line = 0.0
+    rumble_sent = 0
+    rumble_errors = []
+    rumble_unsent = 0   # loop passes where vibration was on but no sender was active
+    notified_t = 0
     # ViGEm's callback wakes the select() below through this pair, so vibration is sent at once.
     wake_r, wake_w = socket.socketpair()
     wake_r.setblocking(False)
@@ -234,12 +245,30 @@ def main():
                     rumble_seq += 1
                     try:
                         sock.sendto(encode_rumble(key, validator.session, origin, rumble_seq, *motors), peer)
-                    except OSError:
-                        pass  # network hiccup; the next repeat or change tries again
-                    if (a.dry_run or a.test_rumble) and motors != shown_motors:
+                        rumble_sent += 1
+                    except OSError as e:
+                        rumble_errors.append(str(e))  # the next repeat or change tries again
+                    # at most 10 lines/s, but always show "off" so the end of each effect is visible
+                    if show_rumble and motors != shown_motors and (
+                            motors == RUMBLE_OFF or now - last_rumble_line >= 0.1):
                         log("  rumble large=%d small=%d" % motors)
                         shown_motors = motors
+                        last_rumble_line = now
+            elif rumble_on and rumble_src.motors != RUMBLE_OFF:
+                rumble_unsent += 1
             if now - stats_t >= 5.0:
+                if a.show and rumble_on:
+                    line = "Last %.0f s: %d input packets, rumble: %d changes from the game, %d sent" % (
+                        now - stats_t, accepted, sink.notifications - notified_t, rumble_sent)
+                    if rumble_errors:
+                        line += ", %d send errors (last: %s)" % (len(rumble_errors), rumble_errors[-1])
+                    if rumble_unsent:
+                        line += ", vibration on while no sender was active"
+                    log(line + ", now large=%d small=%d" % rumble_src.motors)
+                notified_t = sink.notifications
+                rumble_sent = 0
+                rumble_errors = []
+                rumble_unsent = 0
                 if drops:
                     log("Last %.0f s: %d accepted, dropped %s" % (
                         now - stats_t, accepted, ", ".join("%d %s" % (n, r) for r, n in drops.items())))
