@@ -25,6 +25,7 @@ class Config:
     rdp_port: int = 3389           # sender: Remote Desktop port (443 for a gateway)
     timeout_ms: int = 250          # receiver: release all inputs after this much silence
     max_clock_skew_s: float = 10.0  # receiver: drop packets whose clock differs more; 0 disables
+    rumble: bool = True            # receiver sends vibration back; sender applies it to the controller
 
 
 def load(path: Optional[str] = None) -> Config:

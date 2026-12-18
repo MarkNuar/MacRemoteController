@@ -10,5 +10,6 @@
   "rdp_host": "",
   "rdp_port": 3389,
   "timeout_ms": 250,
-  "max_clock_skew_s": 10
+  "max_clock_skew_s": 10,
+  "rumble": true
 }

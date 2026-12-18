@@ -29,6 +29,37 @@ Acceptance rules (Receiver-side, see ``Validator``):
     accepted packet (a sender restart), otherwise dropped ("old session").
     Once nothing was accepted for ``idle_reset`` seconds, any new session is
     accepted, so a clock that jumped backwards cannot lock the sender out.
+
+Rumble (receiver -> sender, big-endian, 42 bytes)
+-------------------------------------------------
+
+The receiver sends these from its listening socket to the address of the last
+accepted input packet, only while input is arriving. They are a separate packet
+type (own magic and length), so an input packet can never pass as rumble or the
+other way round.
+
+  offset size field
+  0      2    magic      b"GR"
+  2      1    version    RUMBLE_VERSION
+  3      1    flags      reserved, 0
+  4      8    session    the sender session this is meant for (echoed)
+  12     8    origin     random id chosen at each receiver start
+  20     4    seq        packet number for this origin, starts at 1
+  24     1    large      large (low-frequency, left) motor 0..255
+  25     1    small      small (high-frequency, right) motor 0..255
+  26     16   mac        HMAC-SHA256 of bytes 0..25, truncated to 16 bytes
+
+Each packet carries the full motor state. Sending (``RumbleRepeater``): on every
+change, every RUMBLE_REPEAT_S while a motor is on, and RUMBLE_STOP_REPEATS times
+in all when both drop to 0. The sender runs each nonzero state for RUMBLE_HOLD_MS
+only, so if packets stop the controller goes quiet by itself.
+
+Acceptance rules (sender side, see ``RumbleValidator``):
+  * wrong length, magic, version or HMAC          -> dropped ("invalid")
+  * session is not the sender's own                -> dropped ("other session")
+  * same origin, seq <= last accepted seq          -> dropped ("replay / out of order")
+  * new origin while the current one sent a packet less than ``takeover``
+    seconds ago                                     -> dropped ("another receiver is active")
 """
 from __future__ import annotations
 
@@ -162,6 +193,116 @@ def decode(key: bytes, data: bytes) -> Packet:
     _, _, _, session, seq, time_ms = _HEADER.unpack_from(body, 0)
     fields = _STATE.unpack_from(body, _HEADER.size)
     return Packet(session, seq, time_ms, PadState(*fields).clamped())
+
+
+@dataclass(frozen=True)
+class RumblePacket:
+    session: int
+    origin: int
+    seq: int
+    large: int
+    small: int
+
+
+RUMBLE_MAGIC = b"GR"
+RUMBLE_VERSION = 1
+_RUMBLE_BODY = struct.Struct("!2sBBQQIBB")
+RUMBLE_SIZE = _RUMBLE_BODY.size + MAC_SIZE
+RUMBLE_REPEAT_S = 0.1     # receiver: resend interval while a motor is on
+RUMBLE_STOP_REPEATS = 3   # receiver: how many times the "off" state is sent
+RUMBLE_HOLD_MS = 250      # sender: each nonzero state runs this long unless refreshed
+RUMBLE_OFF = (0, 0)
+
+
+def encode_rumble(key: bytes, session: int, origin: int, seq: int, large: int, small: int) -> bytes:
+    body = _RUMBLE_BODY.pack(RUMBLE_MAGIC, RUMBLE_VERSION, 0, session, origin, seq,
+                             _clamp(large, 0, 255), _clamp(small, 0, 255))
+    return body + _mac(key, body)
+
+
+def decode_rumble(key: bytes, data: bytes) -> RumblePacket:
+    """Parse and authenticate one rumble datagram. Raises InvalidPacket."""
+    if len(data) != RUMBLE_SIZE:
+        raise InvalidPacket("bad length %d" % len(data))
+    if data[:2] != RUMBLE_MAGIC:
+        raise InvalidPacket("bad magic")
+    if data[2] != RUMBLE_VERSION:
+        raise InvalidPacket("rumble version %d, expected %d" % (data[2], RUMBLE_VERSION))
+    body, mac = data[:_RUMBLE_BODY.size], data[_RUMBLE_BODY.size:]
+    if not hmac.compare_digest(mac, _mac(key, body)):
+        raise InvalidPacket("bad HMAC (wrong key?)")
+    _, _, _, session, origin, seq, large, small = _RUMBLE_BODY.unpack(body)
+    return RumblePacket(session, origin, seq, large, small)
+
+
+class RumbleValidator:
+    """Sender-side filter for rumble packets addressed to ``session``."""
+
+    def __init__(self, key: bytes, session: int, takeover: float = 1.0, monotonic=time.monotonic):
+        self.key = key
+        self.session = session
+        self.takeover = takeover
+        self._monotonic = monotonic
+        self.origin: Optional[int] = None
+        self.last_seq = 0
+        self.last_accept = float("-inf")
+
+    def check(self, data: bytes) -> Tuple[Optional[RumblePacket], str]:
+        """Return (packet, "ok") or (packet, "new origin"), or (None, reason) when dropped."""
+        try:
+            pkt = decode_rumble(self.key, data)
+        except InvalidPacket as e:
+            return None, "invalid: %s" % e
+        if pkt.session != self.session:
+            return None, "other session"
+        mono = self._monotonic()
+        if pkt.origin == self.origin:
+            if pkt.seq <= self.last_seq:
+                return None, "replay / out of order"
+            result = "ok"
+        else:
+            if self.origin is not None and mono - self.last_accept < self.takeover:
+                return None, "another receiver is active"
+            result = "new origin"
+        self.origin = pkt.origin
+        self.last_seq = pkt.seq
+        self.last_accept = mono
+        return pkt, result
+
+
+class RumbleRepeater:
+    """Receiver side: decides when to send the motor state (see the spec at the top)."""
+
+    def __init__(self, repeat: float = RUMBLE_REPEAT_S, stop_repeats: int = RUMBLE_STOP_REPEATS):
+        self.repeat = repeat
+        self.stop_repeats = stop_repeats
+        self.reset()
+
+    def reset(self):
+        """Forget what was sent: the next call to due() sends (e.g. for a new sender session)."""
+        self.last: Optional[Tuple[int, int]] = None
+        self.last_t = float("-inf")
+        self.offs_left = 0
+
+    def due(self, motors: Tuple[int, int], now: float) -> bool:
+        """True if ``motors`` should be sent now; the caller then sends it."""
+        if motors != self.last:
+            self.last = motors
+            self.offs_left = self.stop_repeats - 1 if motors == RUMBLE_OFF else 0
+        elif now - self.last_t < self.repeat:
+            return False
+        elif motors == RUMBLE_OFF:
+            if self.offs_left <= 0:
+                return False
+            self.offs_left -= 1
+        self.last_t = now
+        return True
+
+    def next_due(self) -> Optional[float]:
+        """When due() may next return True without a change, or None if not before a change."""
+        if self.last is None or (self.last == RUMBLE_OFF and self.offs_left <= 0):
+            return None
+        return self.last_t + self.repeat
 
 
 class Validator:

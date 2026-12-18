@@ -160,5 +160,78 @@ class ValidatorRules(unittest.TestCase):
         self.assertEqual(self.v.check(self.pkt(2, 2, offset_ms=-1000))[1], "new session")
 
 
+class Rumble(unittest.TestCase):
+    SESSION = 0x1111
+    ORIGIN = 0x2222
+
+    def setUp(self):
+        self.clocks = FakeClocks()
+        self.v = p.RumbleValidator(KEY, self.SESSION, takeover=1.0, monotonic=lambda: self.clocks.mono)
+
+    def pkt(self, seq, large=10, small=20, session=None, origin=None, key=KEY):
+        return p.encode_rumble(key, self.SESSION if session is None else session,
+                               self.ORIGIN if origin is None else origin, seq, large, small)
+
+    def test_round_trip_and_clamp(self):
+        data = p.encode_rumble(KEY, 1, 2, 3, 300, -4)
+        self.assertEqual(len(data), p.RUMBLE_SIZE)
+        self.assertEqual(p.decode_rumble(KEY, data), p.RumblePacket(1, 2, 3, 255, 0))
+
+    def test_packet_types_do_not_mix(self):
+        with self.assertRaises(p.InvalidPacket):
+            p.decode_rumble(KEY, p.encode(KEY, 1, 1, STATE, time_ms=T0))
+        with self.assertRaises(p.InvalidPacket):
+            p.decode(KEY, p.encode_rumble(KEY, 1, 2, 3, 4, 5))
+
+    def test_accepts_own_session_in_order(self):
+        pkt, result = self.v.check(self.pkt(1))
+        self.assertEqual((pkt.large, pkt.small, result), (10, 20, "new origin"))
+        self.assertEqual(self.v.check(self.pkt(2))[1], "ok")
+
+    def test_drops_bad_hmac_other_session_and_replay(self):
+        self.assertTrue(self.v.check(self.pkt(1, key=b"x" * 32))[1].startswith("invalid"))
+        self.assertEqual(self.v.check(self.pkt(1, session=0x9999))[1], "other session")
+        self.v.check(self.pkt(5))
+        self.assertEqual(self.v.check(self.pkt(5))[1], "replay / out of order")
+        self.assertEqual(self.v.check(self.pkt(4))[1], "replay / out of order")
+
+    def test_receiver_restart_takes_over_after_silence(self):
+        self.v.check(self.pkt(50))
+        self.clocks.advance(0.5)
+        self.assertEqual(self.v.check(self.pkt(1, origin=0x3333))[1], "another receiver is active")
+        self.clocks.advance(1.0)
+        self.assertEqual(self.v.check(self.pkt(1, origin=0x3333))[1], "new origin")
+        self.assertEqual(self.v.check(self.pkt(2, origin=0x3333))[1], "ok")
+
+
+class RumbleSchedule(unittest.TestCase):
+    def sends(self, r, motors, times):
+        return [t for t in times if r.due(motors, t)]
+
+    def test_on_state_repeats_until_changed(self):
+        r = p.RumbleRepeater(repeat=0.1, stop_repeats=3)
+        self.assertEqual(self.sends(r, (100, 0), [0.0, 0.05, 0.1, 0.15, 0.2]), [0.0, 0.1, 0.2])
+        self.assertAlmostEqual(r.next_due(), 0.3)
+
+    def test_change_is_sent_at_once(self):
+        r = p.RumbleRepeater(repeat=0.1)
+        r.due((100, 0), 0.0)
+        self.assertTrue(r.due((100, 50), 0.01))
+
+    def test_off_is_sent_a_fixed_number_of_times(self):
+        r = p.RumbleRepeater(repeat=1.0, stop_repeats=3)  # whole and half seconds: exact in binary
+        r.due((100, 0), 0.0)
+        times = [0.5 + 0.5 * i for i in range(10)]
+        self.assertEqual(self.sends(r, p.RUMBLE_OFF, times), [0.5, 1.5, 2.5])
+        self.assertIsNone(r.next_due())
+
+    def test_reset_resends_current_state(self):
+        r = p.RumbleRepeater(repeat=0.1, stop_repeats=1)
+        self.assertTrue(r.due(p.RUMBLE_OFF, 0.0))
+        self.assertFalse(r.due(p.RUMBLE_OFF, 1.0))
+        r.reset()
+        self.assertTrue(r.due(p.RUMBLE_OFF, 1.01))
+
+
 if __name__ == "__main__":
     unittest.main()

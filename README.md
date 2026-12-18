@@ -141,6 +141,7 @@ Upgrading from MacRemoteController: `install` also removes the old LaunchAgent a
 | `python3 sender/sender.py --show` | also prints the controller state and the packet rate |
 | `python3 sender/sender.py --always` | forwards even without a Remote Desktop session (`--fake` implies this) |
 | `python receiver\receiver.py --dry-run` | prints what arrives instead of driving a pad; runs on any OS |
+| `python receiver\receiver.py --test-rumble` | sends a vibration pattern to the sender instead of the game's (large motor, pause, small motor, pause) |
 | `python3 -m unittest -v` | protocol and session tests (standard library only) |
 
 To test everything on one machine: start `receiver/receiver.py --dry-run`, then run
@@ -149,6 +150,9 @@ To test everything on one machine: start `receiver/receiver.py --dry-run`, then 
 The `probes/` folder has two standalone checks for a new setup:
 - `udp_probe.py` checks that UDP reaches the PC, and measures loss and reordering.
 - `vpad_probe.py` checks that a virtual pad is visible inside the RDP session.
+- `rumble_probe.py` checks that the sender can make your controller vibrate.
+
+`udp_probe.py` also reports whether its echoes come back from the PC, which is the path rumble uses.
 
 ## Configuration reference
 
@@ -167,6 +171,7 @@ The `probes/` folder has two standalone checks for a new setup:
 | `rdp_port` | `3389` | Remote Desktop port; usually `443` through a gateway |
 | `timeout_ms` | `250` | receiver releases all inputs after this long without a valid packet |
 | `max_clock_skew_s` | `10` | receiver drops packets whose timestamp is further than this from its own clock; `0` disables |
+| `rumble` | `true` | receiver sends the game's vibration back; sender plays it on the controller |
 
 Both programs accept `--config PATH` and `--log FILE`.
 
@@ -188,6 +193,14 @@ retransmitted. The exact layout is documented in [`shared/protocol.py`](shared/p
   are dropped. Both clocks only need to be roughly right, which network time handles.
 
 Every 5 seconds, the receiver logs how many packets it dropped and why.
+
+**Rumble** travels the other way. When a game sets vibration on the virtual pad, the
+receiver sends the motor levels back to the address its input packets come from, from
+the same port. It sends on every change, every 100 ms while a motor is on, and three
+times when the vibration stops. The sender plays each update for 250 ms only, so if the PC
+stops sending, the controller goes quiet by itself. Rumble packets have their own format
+and the same HMAC, and the sender accepts only those meant for its own session. Nothing
+extra needs opening in a firewall: the replies follow the path the input already uses.
 
 ## Logs
 
@@ -212,6 +225,7 @@ paste `%LOCALAPPDATA%\RemotePad` into the Explorer address bar to open the folde
 | Sender stays on `No Remote Desktop session` while you are connected | While connected, run `netstat -an -p tcp \| grep ESTABLISHED` (macOS) or `netstat -an \| findstr 3389` (Windows) and look for the PC's address. If your client goes through a gateway (port 443), set `rdp_host` and `rdp_port` to it. Or set `require_rdp` to `false`. |
 | macOS: sender finds no controller, or input stops when another app has focus | Allow your terminal (or Python, for the LaunchAgent) under System Settings → Privacy & Security → Input Monitoring, then restart it. |
 | `Could not create the virtual pad` | The ViGEmBus driver is not installed. |
+| No vibration | Run the sender with `--show`: it logs `Rumble: receiving vibration updates from the PC.` once updates arrive. If not, check `rumble` in both configs and run `udp_probe.py` (its echoes take the same path). If they arrive but nothing vibrates, run `probes/rumble_probe.py`: some controllers vibrate only over one connection (USB or Bluetooth). |
 
 ## Project layout
 

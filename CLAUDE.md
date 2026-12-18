@@ -40,7 +40,8 @@ over a corporate VPN, Windows App as the RDP client; use cases include Unreal En
 - `tests/`: `python3 -m unittest -v` from the repo root. Both platform modules are tested
   on any OS (Windows parts with a synthetic TCP table and fixed-width ctypes structs).
 - `sender/start_sender.command`, `sender/start_sender.bat`, `receiver/start_receiver.bat`: launchers.
-- `probes/`: the stand-alone UDP and virtual-pad checks run before building.
+- `probes/`: stand-alone checks: UDP path (with echo, so both directions), virtual pad,
+  controller rumble (`rumble_probe.py`).
 
 ## Constraints
 
@@ -61,6 +62,9 @@ over a corporate VPN, Windows App as the RDP client; use cases include Unreal En
 - A ViGEm Xbox 360 pad created inside the RDP session (`SESSIONNAME=RDP-Tcp#0`) is
   visible through XInput in that session (slot 0), with correct buttons, sticks and triggers.
 - The user's controller is a Google Stadia Controller; SDL maps it as a GameController.
+- 2026-12-18: UDP from the PC back to the Mac also passes the VPN (udp_probe echoes
+  1200/1200; round trip median 15 ms, p95 56 ms). The Stadia controller vibrates through
+  pygame-ce `Controller.rumble` on the Mac (pygame-ce 2.5.6, SDL 2.32.10), both motors.
 
 ## Design decisions
 
@@ -89,6 +93,14 @@ over a corporate VPN, Windows App as the RDP client; use cases include Unreal En
   did not help; `platform_mac.hide_from_dock()` sets the NSApp activation policy to Accessory
   via ctypes/libobjc right after display init (verified: lsappinfo type "UIElement").
 - `--log` also redirects file descriptors 1 and 2, so native SDL/macOS messages land in the log.
+- Rumble (`rumble`, default on): the only receiver -> sender traffic. The receiver sends
+  from its listening socket to the source address of the last accepted input packet, only
+  while input arrives (so no extra firewall rule, and the sender's socket is bound at start).
+  Separate packet type (`GR`, 42 bytes), echoes the sender's session; `RumbleValidator`
+  checks it, `RumbleRepeater` schedules it (change, 100 ms repeat while on, 3x off). The
+  sender plays each update for 250 ms, so losing packets cannot leave it vibrating.
+  vgamepad's notification callback runs on ViGEm's thread: it only stores the motors and
+  wakes the main loop through a socketpair.
 - Validator: same session needs a higher seq; a new session takes over only after the
   current one has been silent for `timeout_ms` (prevents two senders fighting) and
   only if its timestamp is newer, unless nothing was accepted for `idle_reset`
@@ -108,6 +120,8 @@ over a corporate VPN, Windows App as the RDP client; use cases include Unreal En
 
 - The PC restarted at ~2 AM on 2026-12-17, probably nightly maintenance; the user is
   asking IT. Diagnose with System event IDs 1074 (planned) vs 1001/41/6008 (crash).
+- Rumble: verified over loopback on the Mac with the real controller (`--test-rumble`), not
+  yet with a game on the PC (needs the new receiver there, and the vgamepad callback is untested).
 - Not yet observed: whether the receiver survives an RDP disconnect + reconnect (the
   RemoteConnect trigger restarts it if not), and whether controller-only play keeps the
   Mac awake past its idle timer (`caffeinate -u` on input).

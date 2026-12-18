@@ -24,10 +24,15 @@ To save power, polling slows down when there is nothing to do:
 The sender never keeps the computer awake by itself. While you use the controller, it
 tells the system you are active (like a key press, at most every 30 s), so the computer
 sleeps and locks on its normal timer once you stop playing.
+
+With rumble on (the default), vibration from the PC arrives on the same socket and is
+played on the controller. Each update runs for 250 ms unless the next one renews it,
+so the controller goes quiet by itself if the PC stops sending.
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import math
 import os
 import signal
@@ -39,7 +44,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from shared import config as config_mod  # noqa: E402
 from shared.console import log, setup as setup_output  # noqa: E402
-from shared.protocol import BUTTONS, NEUTRAL, PadState, encode, key_from_config, new_session_id  # noqa: E402
+from shared.protocol import (BUTTONS, NEUTRAL, RUMBLE_HOLD_MS, RUMBLE_OFF, PadState,  # noqa: E402
+                             RumbleValidator, encode, key_from_config, new_session_id)
 from sender.session import RDP_CHECK_INTERVAL, RdpWatcher, UserActivity, platform  # noqa: E402
 
 NO_CONTROLLER_INTERVAL = 0.5  # seconds between polls while no controller is connected
@@ -65,6 +71,9 @@ class FakeSource:
             lx=int(math.cos(t * math.pi) * 32767),
             ly=int(math.sin(t * math.pi) * 32767),
         )
+
+    def rumble(self, large: int, small: int):
+        pass  # no motors; --show prints what arrives
 
     def close(self):
         pass
@@ -96,6 +105,7 @@ class PygameSource:
         self.name = "no controller"
         self.next_scan = 0.0
         self.waiting_logged = False
+        self.can_rumble = True
         P = pygame
         self.button_map = [
             (P.CONTROLLER_BUTTON_A, BUTTONS["A"]),
@@ -130,6 +140,7 @@ class PygameSource:
             if self.ctl.is_controller(i):
                 self.pad = self.ctl.Controller(i)
                 self.name = self.pad.name
+                self.can_rumble = True
                 log("Controller connected: %s" % self.name)
                 self.waiting_logged = False
                 return
@@ -164,8 +175,56 @@ class PygameSource:
             ry=-pad.get_axis(P.CONTROLLER_AXIS_RIGHTY),
         ).clamped()
 
+    def rumble(self, large: int, small: int):
+        """Run the motors (0..255 each) for RUMBLE_HOLD_MS; both 0 stops them."""
+        pad = self.pad
+        if pad is None or not self.can_rumble:
+            return
+        try:
+            if not (large or small):
+                pad.stop_rumble()
+            elif not pad.rumble(large / 255.0, small / 255.0, RUMBLE_HOLD_MS):
+                raise self.pg.error("SDL refused the request")
+        except (AttributeError, self.pg.error) as e:  # old pygame-ce, or no rumble support
+            log("Rumble not available on %s (%s); ignoring vibration." % (self.name, e))
+            self.can_rumble = False
+
     def close(self):
+        if self.pad is not None:
+            self.rumble(*RUMBLE_OFF)
         self.pg.quit()
+
+
+class RumbleIn:
+    """Reads rumble packets from the PC on the sender's socket (non-blocking)."""
+
+    def __init__(self, sock, key: bytes, session: int):
+        self.sock = sock
+        self.validator = RumbleValidator(key, session)
+        self.drops = collections.Counter()
+        self.received = 0
+        self.working_logged = False
+
+    def poll(self):
+        """Return the newest valid (large, small) waiting on the socket, or None."""
+        newest = None
+        for _ in range(256):  # bounded: never stall the poll loop
+            try:
+                data, _ = self.sock.recvfrom(2048)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                continue  # e.g. WSAECONNRESET on Windows after an ICMP "port unreachable"
+            pkt, result = self.validator.check(data)
+            if pkt is None:
+                self.drops[result] += 1
+                continue
+            self.received += 1
+            newest = (pkt.large, pkt.small)
+            if not self.working_logged:
+                log("Rumble: receiving vibration updates from the PC.")
+                self.working_logged = True
+        return newest
 
 
 def _interrupt(*_):
@@ -201,8 +260,12 @@ def main():
               % (cfg.keepalive_hz, cfg.timeout_ms))
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("", 0))  # bound now so rumble can be read before the first send (Windows needs it)
+    sock.setblocking(False)
     session = new_session_id()
     seq = 0
+    rumble_in = RumbleIn(sock, key, session) if cfg.rumble else None
+    motors = RUMBLE_OFF
     watcher = None
     if cfg.require_rdp and not (a.fake or a.always):
         if plat is None:
@@ -240,9 +303,13 @@ def main():
             return False
 
     def release():
-        """Let go of everything on the PC now, rather than after its timeout."""
+        """Let go of everything on the PC now, rather than after its timeout; stop vibrating."""
+        nonlocal motors
         for _ in range(3):
             try_send(NEUTRAL)
+        if source is not None and motors != RUMBLE_OFF:
+            source.rumble(*RUMBLE_OFF)
+        motors = RUMBLE_OFF
 
     source = None              # opened only while forwarding
     last_state = None          # None: nothing sent yet, or the controller went away
@@ -281,6 +348,15 @@ def main():
                         log("Source: fake input")
                 state = source.read()
                 now = time.monotonic()
+                if rumble_in is not None:
+                    new_motors = rumble_in.poll()
+                    if new_motors is not None and source.connected:
+                        # Apply every update, even an unchanged one: each renews the 250 ms hold.
+                        if new_motors != RUMBLE_OFF or motors != RUMBLE_OFF:
+                            source.rumble(*new_motors)
+                        if a.show and new_motors != motors:
+                            log("rumble large=%d small=%d" % new_motors)
+                        motors = new_motors
                 if source.connected:
                     changed = state != last_state
                     if changed:
@@ -303,7 +379,14 @@ def main():
                         last_state = None
                     interval = NO_CONTROLLER_INTERVAL
             if a.show and now - stats_t >= 5.0:
-                log("(%.0f packets/s, polling at %.1f Hz)" % (sent / (now - stats_t), 1 / interval))
+                extra = ""
+                if rumble_in is not None and (rumble_in.received or rumble_in.drops):
+                    extra = ", rumble: %d received" % rumble_in.received
+                    if rumble_in.drops:
+                        extra += ", dropped " + ", ".join("%d %s" % (n, r) for r, n in rumble_in.drops.items())
+                    rumble_in.received = 0
+                    rumble_in.drops.clear()
+                log("(%.0f packets/s, polling at %.1f Hz%s)" % (sent / (now - stats_t), 1 / interval, extra))
                 sent, stats_t = 0, now
             next_t += interval
             delay = next_t - time.monotonic()
